@@ -31,8 +31,9 @@ pub struct StandardWindowExpr {
     partition_by: Vec<Arc<dyn PhysicalExpr>>,
     order_by: Vec<PhysicalSortExpr>,
     window_frame: Arc<WindowFrame>,
-    /// Whether the evaluator uses the window frame and evaluates its frames
-    /// independently, checked once for [`WindowExpr::evaluate_partitions`]
+    /// Whether the evaluator evaluates its frames (or the ranges of
+    /// [`PartitionEvaluator::get_range`]) independently, checked once for
+    /// [`WindowExpr::evaluate_partitions`]
     frames_independent: OnceLock<bool>,
 }
 
@@ -78,8 +79,9 @@ impl StandardWindowExpr {
         Ok(())
     }
 
-    /// Evaluates `evaluator`, which uses the window frame, on the frame of every
-    /// row of `partitions` in one call. `batch` starts at the first row of
+    /// Evaluates `evaluator` on the window frame of every row of `partitions` in
+    /// one call, or on the ranges of [`PartitionEvaluator::get_range`] if it does
+    /// not use the window frame. `batch` starts at the first row of
     /// `partitions`.
     fn evaluate_frames(
         &self,
@@ -88,6 +90,18 @@ impl StandardWindowExpr {
         partitions: &[Range<usize>],
     ) -> Result<ArrayRef> {
         let mut values = self.evaluate_args(batch)?;
+        if !evaluator.uses_window_frame() {
+            let span = partition_span(partitions);
+            let mut ranges = Vec::with_capacity(span.len());
+            for partition in partitions {
+                let start = partition.start - span.start;
+                for idx in 0..partition.len() {
+                    let range = evaluator.get_range(idx, partition.len())?;
+                    ranges.push(start + range.start..start + range.end);
+                }
+            }
+            return evaluator.evaluate_ranges(&values, &ranges);
+        }
         let order_bys = get_orderby_values(self.order_by_columns(batch)?);
         let ranges =
             calculate_frames(&self.window_frame, &self.order_by, &order_bys, partitions)?;
@@ -143,10 +157,9 @@ impl WindowExpr for StandardWindowExpr {
         partitions: &[Range<usize>],
     ) -> Result<Option<ArrayRef>> {
         let frames_independent = self.frames_independent.get_or_init(|| {
-            self.expr.create_evaluator().is_ok_and(|evaluator| {
-                evaluator.uses_window_frame()
-                    && evaluator.evaluates_frames_independently()
-            })
+            self.expr
+                .create_evaluator()
+                .is_ok_and(|evaluator| evaluator.evaluates_frames_independently())
         });
         if !frames_independent {
             return Ok(None);
@@ -225,6 +238,8 @@ impl WindowExpr for StandardWindowExpr {
             } else {
                 evaluator.is_causal()
             };
+            let ranges_independent =
+                !uses_window_frame && evaluator.evaluates_frames_independently();
             for idx in state.last_calculated_index..num_rows {
                 let frame_range = if uses_window_frame {
                     state
@@ -250,6 +265,9 @@ impl WindowExpr for StandardWindowExpr {
                 if frame_range.end == num_rows
                     && !is_causal
                     && !partition_batch_state.is_end
+                    // A range that more rows would not extend is already complete
+                    && (!ranges_independent
+                        || evaluator.get_range(idx, num_rows + 1)? != frame_range)
                 {
                     break;
                 }

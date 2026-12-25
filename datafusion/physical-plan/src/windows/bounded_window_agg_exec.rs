@@ -1833,7 +1833,7 @@ fn can_evaluate_complete(expr: &Arc<dyn WindowExpr>) -> bool {
             .as_any()
             .downcast_ref::<StandardWindowExpr>()
             .and_then(|e| e.get_standard_func_expr().create_evaluator().ok())
-            .is_some_and(|e| e.uses_window_frame() && e.evaluates_frames_independently())
+            .is_some_and(|e| e.evaluates_frames_independently())
 }
 
 /// The [`LimitEffect`] of one window expression. Plain and sliding aggregates

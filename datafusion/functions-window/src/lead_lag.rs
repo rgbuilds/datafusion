@@ -578,7 +578,8 @@ impl PartitionEvaluator for WindowShiftEvaluator {
                 let offset: usize = self.non_null_offsets.iter().sum();
                 min(idx.saturating_add(offset).saturating_add(1), n_rows)
             } else if !self.ignore_nulls {
-                min(idx.saturating_add(offset), n_rows)
+                // Include the row that LEAD reads
+                min(idx.saturating_add(offset).saturating_add(1), n_rows)
             } else {
                 n_rows
             };
@@ -692,6 +693,38 @@ impl PartitionEvaluator for WindowShiftEvaluator {
         }
     }
 
+    /// Gathers the results for the ranges of [`Self::get_range`], which are
+    /// shorter than `offset + 1` rows when the row to read is outside the partition.
+    fn evaluate_ranges(
+        &mut self,
+        values: &[ArrayRef],
+        ranges: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        if self.ignore_nulls {
+            let results = ranges
+                .iter()
+                .map(|range| self.evaluate(values, range))
+                .collect::<Result<Vec<_>>>()?;
+            return ScalarValue::iter_to_array(results);
+        }
+        let offset = offset_magnitude(self.shift_offset);
+        let is_lag = self.is_lag();
+        let mut indices =
+            ShiftIndexBuilder::new(ranges.len(), self.default_value.is_null());
+        for range in ranges {
+            let in_partition = range.len().checked_sub(1) == Some(offset);
+            indices.append_option(
+                in_partition.then(|| if is_lag { range.start } else { range.end - 1 }),
+            );
+        }
+        indices.finish(&values[0], &self.default_value)
+    }
+
+    fn evaluates_frames_independently(&self) -> bool {
+        // With IGNORE NULLS, `get_range` depends on the rows evaluated before
+        !self.ignore_nulls
+    }
+
     fn evaluate_all(
         &mut self,
         values: &[ArrayRef],
@@ -769,7 +802,7 @@ mod tests {
             ignore_nulls: false,
             non_null_offsets: Default::default(),
         };
-        assert_eq!(lead_fn.get_range(6, 10)?, Range { start: 6, end: 8 });
+        assert_eq!(lead_fn.get_range(6, 10)?, Range { start: 6, end: 9 });
         assert_eq!(lead_fn.get_range(9, 10)?, Range { start: 9, end: 10 });
 
         // LEAD(2 ignore nulls)

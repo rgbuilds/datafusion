@@ -226,6 +226,10 @@ pub trait PartitionEvaluator: Debug + Send + std::any::Any {
     /// `values` inside that frame. A new evaluator can then evaluate the
     /// frames of several partitions, concatenated in `values`, in one call.
     ///
+    /// For a function that does not [use the window frame](Self::uses_window_frame),
+    /// the frames are the ranges that [`Self::get_range`] returns for each row, which
+    /// must then not depend on the rows evaluated before.
+    ///
     /// The default [`Self::evaluate_ranges`] builds its result with
     /// [`ScalarValue::iter_to_array`], which gives every row of a dictionary
     /// its own key. A function with a dictionary return type that sets this
